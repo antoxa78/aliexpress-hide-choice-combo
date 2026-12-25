@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AliExpress - Hide Choice & Combo Deals (Fixed)
 // @namespace    http://tampermonkey.net/
-// @version      1.7
+// @version      1.8
 // @description  Hides AliExpress Choice, Combo, Bundle deals, and picks listings with a floating toggle button, automatic GitHub update badge, and live debug.
 // @match        *://*.aliexpress.com/*
 // @match        *://*.aliexpress.ru/*
@@ -27,7 +27,8 @@
     const CONTROLS_ID = 'ae-filter-controls';
     const SCAN_INTERVAL_MS = 1500;
 
-    const SCRIPT_VERSION = '1.7';
+    const SHARED_COOKIE_MAX_AGE = 31536000; // 1 year
+    const SCRIPT_VERSION = '1.8';
     const UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
     const UPDATE_CHECK_MIN_INTERVAL_MS = 30 * 60 * 1000;
     const RAW_SCRIPT_URL = 'https://raw.githubusercontent.com/antoxa78/aliexpress-hide-choice-combo/main/aliexpress-hide-choice-combo.user.js';
@@ -70,10 +71,80 @@
     // and non-/item/ links must pass isPromoCardLink() below.
     const CANDIDATE_LINK_SELECTOR = 'a[href]';
 
-    let isHiding = true;
-    try {
-        isHiding = localStorage.getItem(STORAGE_KEY) !== 'false';
-    } catch (e) { /* storage unavailable */ }
+    // --- Shared on/off state across subdomains (*.aliexpress.com, *.aliexpress.ru) ---
+    // localStorage is per-origin, so a preference toggled on www.aliexpress.com was lost
+    // when navigating to he.aliexpress.com (or vice versa). A cookie scoped to the
+    // registrable domain is shared by all subdomains; localStorage remains as fallback.
+
+    function getSharedCookieDomain() {
+        const host = location.hostname.toLowerCase();
+        if (host === 'aliexpress.com' || host.endsWith('.aliexpress.com')) return '.aliexpress.com';
+        if (host === 'aliexpress.ru' || host.endsWith('.aliexpress.ru')) return '.aliexpress.ru';
+        return '';
+    }
+
+    function cookiesSupported() {
+        return location.protocol === 'https:' || location.protocol === 'http:';
+    }
+
+    function readSharedCookie() {
+        if (!cookiesSupported()) return null;
+        try {
+            const match = document.cookie.match(
+                new RegExp('(?:^|;\\s*)' + STORAGE_KEY + '=(true|false)(?:;|$)')
+            );
+            return match ? match[1] : null;
+        } catch (e) {
+            return null;
+        }
+    }
+
+    function writeSharedCookie(value) {
+        if (!cookiesSupported()) return;
+        try {
+            const domain = getSharedCookieDomain();
+            let cookie = `${STORAGE_KEY}=${value}; path=/; max-age=${SHARED_COOKIE_MAX_AGE}; SameSite=Lax`;
+            if (domain) cookie += `; domain=${domain}`;
+            if (location.protocol === 'https:') cookie += '; Secure';
+            document.cookie = cookie;
+        } catch (e) { /* cookies unavailable */ }
+    }
+
+    function readLocalPreference() {
+        try {
+            const value = localStorage.getItem(STORAGE_KEY);
+            return value === 'true' || value === 'false' ? value : null;
+        } catch (e) {
+            return null;
+        }
+    }
+
+    function loadEnabledState() {
+        const cookieValue = readSharedCookie();
+        const localValue = readLocalPreference();
+
+        if (cookieValue !== null) {
+            // Shared cookie wins; keep this origin's localStorage in sync.
+            if (localValue !== cookieValue) {
+                try { localStorage.setItem(STORAGE_KEY, cookieValue); } catch (e) { /* ignore */ }
+            }
+            return cookieValue !== 'false';
+        }
+        if (localValue !== null) {
+            // Migrate an existing per-subdomain preference into the shared cookie.
+            writeSharedCookie(localValue);
+            return localValue !== 'false';
+        }
+        return true;
+    }
+
+    function saveEnabledState(hiding) {
+        const value = String(hiding);
+        writeSharedCookie(value);
+        try { localStorage.setItem(STORAGE_KEY, value); } catch (e) { /* ignore */ }
+    }
+
+    let isHiding = loadEnabledState();
 
     const matchedWrappers = new Set();
     const linkToWrapper = new WeakMap();
@@ -156,12 +227,24 @@
 
     btn.addEventListener('click', () => {
         isHiding = !isHiding;
-        try {
-            localStorage.setItem(STORAGE_KEY, String(isHiding));
-        } catch (e) { /* storage unavailable */ }
+        saveEnabledState(isHiding);
         document.documentElement.classList.toggle(ROOT_CLASS, isHiding);
         updateButtonUI();
     });
+
+    function applySharedHidingState(hiding) {
+        if (isHiding === hiding) return;
+        isHiding = hiding;
+        try { localStorage.setItem(STORAGE_KEY, String(isHiding)); } catch (e) { /* ignore */ }
+        document.documentElement.classList.toggle(ROOT_CLASS, isHiding);
+        updateButtonUI();
+    }
+
+    function syncWithSharedCookie() {
+        const cookieValue = readSharedCookie();
+        if (cookieValue === null) return;
+        applySharedHidingState(cookieValue !== 'false');
+    }
 
     // --- Silent update check (the update button only appears when GitHub has a newer version) ---
 
@@ -428,6 +511,8 @@
     function scanAndTag() {
         if (!document.body || document.hidden) return;
 
+        // Pick up preference changes made in another tab or on another subdomain.
+        syncWithSharedCookie();
         pruneAndRevalidate();
         checkedThisScan.clear();
 
@@ -504,8 +589,17 @@
 
         document.addEventListener('visibilitychange', () => {
             if (document.hidden) return;
+            syncWithSharedCookie();
             scheduleScan(0);
             checkForUpdates();
+        });
+
+        // Same-origin tabs: mirror the toggle immediately through localStorage.
+        window.addEventListener('storage', (event) => {
+            if (event.key !== STORAGE_KEY) return;
+            if (event.newValue !== 'true' && event.newValue !== 'false') return;
+            writeSharedCookie(event.newValue);
+            applySharedHidingState(event.newValue !== 'false');
         });
 
         const observer = new MutationObserver(() => scheduleScan(250));

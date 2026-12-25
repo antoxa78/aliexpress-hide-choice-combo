@@ -29,7 +29,7 @@ A Tampermonkey / Violentmonkey userscript that hides AliExpress **Choice**, **Co
 
 After reloading AliExpress, the following floating controls appear in the bottom-right corner:
 
-- **Choice/Combo: Hidden (N)** — click to toggle hiding on/off. The setting is stored in `localStorage` per AliExpress subdomain (`ae_hide_choice_combo_enabled`). If the button reads **Shown**, hiding is currently off — click it once.
+- **Choice/Combo: Hidden (N)** — click to toggle hiding on/off. The preference is stored in a cookie scoped to `.aliexpress.com` / `.aliexpress.ru` (`ae_hide_choice_combo_enabled`), so it is shared across `www.aliexpress.com`, `he.aliexpress.com`, and other AliExpress subdomains — toggling **Shown** on the main page stays **Shown** after navigating to an item page. `localStorage` is kept in sync as a fallback and open tabs update from the shared cookie. If the button reads **Shown**, hiding is currently off — click it once.
 - **↑ Update vX.Y** — appears only when the GitHub raw script has a newer `@version` than the installed one. Clicking it opens the GitHub/Tampermonkey update prompt in a new tab. When no update is available, the button stays hidden (`display: none`). The check runs silently on page load, every 6 hours, and when returning to the tab (throttled to once per 30 minutes).
 
 ## How detection works
@@ -52,5 +52,6 @@ The script rescans on DOM mutations and every 1.5 seconds to catch lazy-loaded c
 ## Notes
 
 - The script is `@grant none`; it runs in page context and uses plain `fetch()` against `raw.githubusercontent.com` for the background update check. If GitHub is unreachable, the check fails silently and the update button stays hidden.
+- The on/off preference is shared across AliExpress subdomains via a first-party cookie (`.aliexpress.com` / `.aliexpress.ru`). On first run after upgrading from an older version, an existing per-subdomain `localStorage` value is migrated into the shared cookie; the shared cookie takes precedence afterwards. On non-AliExpress domains (local test fixtures), `localStorage` is used alone.
 - The Choice badge is detected via the `titleIcon` class (covers localized `Choice` / `Choice+` assets even when AliExpress changes the hash or dimensions), plus known asset matching and keyworded alt/src as fallbacks.
 - The script intentionally leaves non-Choice sponsored/ad cards visible unless they match one of the rules above.
