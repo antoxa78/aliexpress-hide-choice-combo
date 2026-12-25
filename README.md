@@ -4,7 +4,7 @@ A Tampermonkey / Violentmonkey userscript that hides AliExpress **Choice**, **Co
 
 ## Features
 
-- Hides **Choice** listings — detected via the Choice title-badge image, localized keywords, and URL patterns.
+- Hides **Choice / Choice+** listings — detected via the Choice title-badge image slot (`titleIcon`), localized keywords, and URL patterns.
 - Hides **Combo / Bundle** deal cards, including cards whose "link" is a `ssr/300000.../BundleDeals2` page rather than a normal `/item/` URL.
 - Hides **picks / recommendation** cards (`sourceType=570`), such as the "Essential Picks" grid on Bundle Deals pages.
 - Supports English, Russian, and Hebrew keywords (`choice`, `combo`, `bundle`, `комбо`, `קומבו`, `מארז` and more).
