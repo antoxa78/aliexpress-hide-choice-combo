@@ -1,0 +1,478 @@
+// ==UserScript==
+// @name         AliExpress - Hide Choice & Combo Deals (Fixed)
+// @namespace    http://tampermonkey.net/
+// @version      1.5
+// @description  Hides AliExpress Choice, Combo, Bundle deals, and picks listings with a floating toggle button, GitHub update checker, and live debug.
+// @match        *://*.aliexpress.com/*
+// @match        *://*.aliexpress.ru/*
+// @grant        none
+// @run-at       document-idle
+// @homepageURL  https://github.com/antoxa78/aliexpress-hide-choice-combo
+// @supportURL   https://github.com/antoxa78/aliexpress-hide-choice-combo/issues
+// @updateURL    https://raw.githubusercontent.com/antoxa78/aliexpress-hide-choice-combo/main/aliexpress-hide-choice-combo.user.js
+// @downloadURL  https://raw.githubusercontent.com/antoxa78/aliexpress-hide-choice-combo/main/aliexpress-hide-choice-combo.user.js
+// ==/UserScript==
+
+(function () {
+    'use strict';
+
+    if (window.__aeChoiceComboFilterLoaded) return;
+    window.__aeChoiceComboFilterLoaded = true;
+
+    const STORAGE_KEY = 'ae_hide_choice_combo_enabled';
+    const HIDDEN_CLASS = 'ae-choice-combo-hidden';
+    const ROOT_CLASS = 'ae-choice-combo-hiding';
+    const BTN_ID = 'ae-filter-toggle-btn';
+    const UPDATE_BTN_ID = 'ae-filter-update-btn';
+    const CONTROLS_ID = 'ae-filter-controls';
+    const SCAN_INTERVAL_MS = 1500;
+
+    const SCRIPT_VERSION = '1.5';
+    const GITHUB_REPO_URL = 'https://github.com/antoxa78/aliexpress-hide-choice-combo';
+    const RAW_SCRIPT_URL = 'https://raw.githubusercontent.com/antoxa78/aliexpress-hide-choice-combo/main/aliexpress-hide-choice-combo.user.js';
+
+    // AliExpress renders the Choice badge as a title icon with an empty alt and a
+    // hash-only URL, e.g. .../kf/S135d2af8d57840b28092ceba069bdb6c4/110x42.png
+    // Neither the DOM text nor the URL contains the word "Choice".
+    const CHOICE_BADGE_ASSET = 'S135d2af8d57840b28092ceba069bdb6c4';
+
+    // Limits for the generic card-wrapper walk (used outside the main search grid).
+    const MAX_UP_LEVELS = 8;
+    const MAX_CARD_WIDTH = 760;
+    const MAX_CARD_HEIGHT = 1100;
+
+    // Keywords are matched as whole words/phrases (Unicode-aware) in card text and labels.
+    // "choice of ..." is explicitly ignored below to avoid hiding cards that just mention it in copy.
+    const BLOCKED_TEXT_RE = new RegExp(
+        '(?:^|[^\\p{L}])' +
+        '(?:choice|combos?|bundles?|kombo|комбо|קומבו|מארז(?:ים)?)' +
+        '(?=$|[^\\p{L}])' +
+        '|(?:^|[^\\p{L}])3\\s+from(?=$|[^\\p{L}])',
+        'iu'
+    );
+
+    // Removed "aff_fcid": affiliate links add it to ordinary product URLs, which hid everything.
+    // sourceType=570: "Essential Picks" / recommendation cards (e.g. the picks grid on Bundle Deals pages).
+    const BLOCKED_URL_PARTS = [
+        'bundle',
+        'ssr/300000',
+        'sourcetype=560',
+        'sourcetype=620',
+        'sourcetype=570',
+        'channel=choice'
+    ];
+
+    // Regular product cards link to /item/, but "Bundle deals" cards link to
+    // /ssr/300000512/BundleDeals2?... and contain no /item/ link at all, and promo
+    // cards can use arbitrary /ssr/<id>/... links. So every anchor is considered,
+    // and non-/item/ links must pass isPromoCardLink() below.
+    const CANDIDATE_LINK_SELECTOR = 'a[href]';
+
+    let isHiding = true;
+    try {
+        isHiding = localStorage.getItem(STORAGE_KEY) !== 'false';
+    } catch (e) { /* storage unavailable */ }
+
+    const matchedWrappers = new Set();
+    const linkToWrapper = new WeakMap();
+    const checkedThisScan = new Set();
+
+    // Hide via a class + root-level stylesheet rule instead of inline style.display:
+    // React re-renders can overwrite inline styles, and restoring them to '' breaks site styles.
+    const style = document.createElement('style');
+    style.textContent = `html.${ROOT_CLASS} .${HIDDEN_CLASS}{display:none !important;}`;
+    (document.head || document.documentElement).appendChild(style);
+    document.documentElement.classList.toggle(ROOT_CLASS, isHiding);
+
+    // --- Floating Controls (hide toggle + update checker) ---
+    for (const id of [CONTROLS_ID, BTN_ID, UPDATE_BTN_ID]) {
+        const oldEl = document.getElementById(id);
+        if (oldEl) oldEl.remove();
+    }
+
+    const controls = document.createElement('div');
+    controls.id = CONTROLS_ID;
+    Object.assign(controls.style, {
+        position: 'fixed',
+        bottom: '20px',
+        right: '20px',
+        zIndex: '999999',
+        display: 'flex',
+        alignItems: 'center',
+        gap: '8px',
+        fontFamily: 'system-ui, -apple-system, sans-serif'
+    });
+
+    const btn = document.createElement('button');
+    btn.id = BTN_ID;
+    btn.type = 'button';
+    Object.assign(btn.style, {
+        padding: '10px 14px',
+        borderRadius: '8px',
+        border: '1px solid rgba(255,255,255,0.2)',
+        color: '#fff',
+        fontFamily: 'inherit',
+        fontSize: '13px',
+        fontWeight: '600',
+        cursor: 'pointer',
+        boxShadow: '0 4px 12px rgba(0,0,0,0.25)',
+        whiteSpace: 'nowrap'
+    });
+
+    const updateBtn = document.createElement('button');
+    updateBtn.id = UPDATE_BTN_ID;
+    updateBtn.type = 'button';
+    Object.assign(updateBtn.style, {
+        padding: '10px 12px',
+        borderRadius: '8px',
+        border: '1px solid rgba(255,255,255,0.2)',
+        color: '#fff',
+        backgroundColor: '#3c4043',
+        fontFamily: 'inherit',
+        fontSize: '13px',
+        fontWeight: '600',
+        cursor: 'pointer',
+        boxShadow: '0 4px 12px rgba(0,0,0,0.25)',
+        whiteSpace: 'nowrap',
+        minWidth: '86px'
+    });
+
+    controls.appendChild(btn);
+    controls.appendChild(updateBtn);
+
+    function updateButtonUI() {
+        const count = matchedWrappers.size;
+        btn.textContent = isHiding
+            ? `Choice/Combo: Hidden (${count})`
+            : `Choice/Combo: Shown (${count})`;
+        btn.style.backgroundColor = isHiding ? '#d93025' : '#1e8e3e';
+        btn.title = 'Toggle hiding of AliExpress Choice / Combo / Bundle listings';
+        btn.setAttribute('aria-pressed', String(isHiding));
+    }
+
+    btn.addEventListener('click', () => {
+        isHiding = !isHiding;
+        try {
+            localStorage.setItem(STORAGE_KEY, String(isHiding));
+        } catch (e) { /* storage unavailable */ }
+        document.documentElement.classList.toggle(ROOT_CLASS, isHiding);
+        updateButtonUI();
+    });
+
+    // --- Check for updates from GitHub ---
+
+    let updateResetTimer = 0;
+
+    function setUpdateButton(text, tooltip) {
+        updateBtn.textContent = text;
+        updateBtn.title = tooltip || '';
+    }
+
+    function resetUpdateButton() {
+        setUpdateButton('↻ Update', `Check for updates on GitHub (installed: v${SCRIPT_VERSION})`);
+    }
+
+    function parseVersionParts(version) {
+        return String(version || '')
+            .split(/[^0-9]+/)
+            .filter(Boolean)
+            .map(Number);
+    }
+
+    function isVersionNewer(remote, current) {
+        const a = parseVersionParts(remote);
+        const b = parseVersionParts(current);
+        const len = Math.max(a.length, b.length);
+        for (let i = 0; i < len; i++) {
+            const x = a[i] || 0;
+            const y = b[i] || 0;
+            if (x !== y) return x > y;
+        }
+        return false;
+    }
+
+    async function checkForUpdates() {
+        if (updateBtn.disabled) return;
+        updateBtn.disabled = true;
+        updateBtn.style.opacity = '0.75';
+        clearTimeout(updateResetTimer);
+        setUpdateButton('Checking…', 'Fetching latest version from GitHub…');
+
+        try {
+            const response = await fetch(`${RAW_SCRIPT_URL}?t=${Date.now()}`, { cache: 'no-store' });
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            const source = await response.text();
+            const match = source.match(/^\/\/\s*@version\s+([^\s]+)/m);
+            if (!match) throw new Error('No @version found in remote script');
+            const remoteVersion = match[1].trim();
+
+            if (isVersionNewer(remoteVersion, SCRIPT_VERSION)) {
+                const shouldUpdate = window.confirm(
+                    `Update available: v${remoteVersion} (installed: v${SCRIPT_VERSION}).\n\n` +
+                    'Open the update page from GitHub?'
+                );
+                if (shouldUpdate) {
+                    setUpdateButton(`↑ v${remoteVersion}`, 'Opening GitHub update page…');
+                    window.open(`${RAW_SCRIPT_URL}?t=${Date.now()}`, '_blank', 'noopener');
+                } else {
+                    resetUpdateButton();
+                }
+            } else {
+                setUpdateButton(`✓ v${SCRIPT_VERSION} up to date`, `Latest version on GitHub: v${remoteVersion}`);
+                updateResetTimer = setTimeout(resetUpdateButton, 3500);
+            }
+        } catch (err) {
+            console.warn('[AE Choice/Combo filter] Update check failed:', err);
+            setUpdateButton('⚠ Check failed', `Could not check ${GITHUB_REPO_URL}: ${err && err.message ? err.message : err}`);
+            updateResetTimer = setTimeout(resetUpdateButton, 4500);
+        } finally {
+            updateBtn.disabled = false;
+            updateBtn.style.opacity = '';
+        }
+    }
+
+    updateBtn.addEventListener('click', checkForUpdates);
+    resetUpdateButton();
+
+    // --- Detection helpers ---
+
+    function isBlockedHref(href) {
+        return BLOCKED_URL_PARTS.some(part => href.includes(part));
+    }
+
+    function getItemId(href) {
+        const m = /\/item\/(\d+)\.html/.exec(href);
+        return m ? m[1] : null;
+    }
+
+    function countDistinctItemIds(el) {
+        const ids = new Set();
+        const links = el.querySelectorAll('a[href*="/item/"]');
+        for (const a of links) {
+            const href = (a.getAttribute('href') || '').toLowerCase();
+            const id = getItemId(href);
+            if (id) {
+                ids.add(id);
+                if (ids.size > 1) return ids.size;
+            }
+        }
+        return ids.size;
+    }
+
+    function hasBlockedText(raw) {
+        const text = String(raw || '').replace(/\bchoice\s+of\b/giu, ' ');
+        return BLOCKED_TEXT_RE.test(text);
+    }
+
+    function isChoiceBadgeImage(img) {
+        const src = img.getAttribute('src') || '';
+        const alt = img.getAttribute('alt') || '';
+        const title = img.getAttribute('title') || '';
+        const cls = typeof img.className === 'string' ? img.className : '';
+        const meta = `${src} ${alt} ${title} ${cls}`;
+
+        if (/(?:choice|combo|bundle)/i.test(meta)) return true;
+        if (src.includes(CHOICE_BADGE_ASSET)) return true;
+        // Current Choice title badge: <img class="...titleIcon..." src=".../110x42.png">
+        if (/titleIcon/i.test(cls) && /110x42/i.test(src)) return true;
+        if (/titleIcon/i.test(cls) && img.naturalWidth === 110 && img.naturalHeight === 42) return true;
+        return false;
+    }
+
+    function shouldHide(card) {
+        // 1. Links inside/around the card
+        const links = card.matches('a[href]') ? [card] : Array.from(card.querySelectorAll('a[href]'));
+        for (const a of links) {
+            const href = (a.getAttribute('href') || '').toLowerCase();
+            if (isBlockedHref(href)) return true;
+        }
+
+        // 2. Image badges (Choice logo, keyworded alt/title/src)
+        const images = card.querySelectorAll('img');
+        for (const img of images) {
+            if (isChoiceBadgeImage(img)) return true;
+        }
+
+        // 3. aria-label / title attributes
+        const labeled = card.querySelectorAll('[aria-label], [title]');
+        for (const el of labeled) {
+            const attrText = `${el.getAttribute('aria-label') || ''} ${el.getAttribute('title') || ''}`;
+            if (attrText.trim() && hasBlockedText(attrText)) return true;
+        }
+
+        // 4. Card text (textContent works for hidden/lazy cards too)
+        if (hasBlockedText(card.textContent || '')) return true;
+
+        return false;
+    }
+
+    // --- Card wrapper resolution ---
+
+    function parentLooksLikeList(parent) {
+        const keys = new Set();
+        let promoIndex = 0;
+
+        for (const child of parent.children) {
+            if (!child || child.nodeType !== 1) continue;
+            const anchors = child.matches('a[href]')
+                ? [child]
+                : Array.from(child.querySelectorAll('a[href]'));
+
+            let key = null;
+            for (const a of anchors) {
+                const href = (a.getAttribute('href') || '').toLowerCase();
+                const id = getItemId(href);
+                if (id) {
+                    key = 'item:' + id;
+                    break;
+                }
+                if (href.includes('/ssr/') || isBlockedHref(href)) {
+                    // Each promo-card child gets its own key; bundle grids repeat the same URL.
+                    key = 'promo:' + (promoIndex++);
+                    break;
+                }
+            }
+            if (key) keys.add(key);
+            if (keys.size > 1) return true;
+        }
+        return false;
+    }
+
+    function getCardWrapper(link) {
+        // Main search grid: the cell wrapper has a stable semantic class.
+        const known = link.closest('[class*="search-item-card-wrapper"]');
+        if (known && !known.contains(btn) && countDistinctItemIds(known) <= 1) {
+            return known;
+        }
+
+        // Generic fallback for other modules (home rows, recommendations, etc.).
+        let cur = link;
+        for (let i = 0; i < MAX_UP_LEVELS; i++) {
+            const parent = cur.parentElement;
+            if (!parent || parent === document.body || parent === document.documentElement || parent.id === 'root') break;
+            if (parent.contains(btn)) break;
+            if (countDistinctItemIds(parent) > 1) break;
+            if (parentLooksLikeList(parent)) break;
+
+            const rect = parent.getBoundingClientRect();
+            if (rect.width > MAX_CARD_WIDTH || rect.height > MAX_CARD_HEIGHT) break;
+
+            cur = parent;
+        }
+        return cur;
+    }
+
+    // Non-/item/ links (bundle cards, promo cards) must really look like a product card,
+    // not a nav link, banner, or footer policy link.
+    function isPromoCardLink(link) {
+        if (link.closest('header, nav, footer, [role="navigation"], [role="banner"], [role="contentinfo"]')) {
+            return false;
+        }
+        if (!link.querySelector('img')) return false;
+        if (!link.closest('[class*="card" i], [class*="product" i], [data-tticheck]')) return false;
+        return (link.textContent || '').trim().length >= 8;
+    }
+
+    // --- Scanning ---
+
+    function pruneAndRevalidate() {
+        for (const wrapper of Array.from(matchedWrappers)) {
+            if (!wrapper.isConnected) {
+                matchedWrappers.delete(wrapper);
+                continue;
+            }
+            // Virtually recycled/updated containers can stop matching; unhide them.
+            if (!shouldHide(wrapper)) {
+                matchedWrappers.delete(wrapper);
+                wrapper.classList.remove(HIDDEN_CLASS);
+            }
+        }
+    }
+
+    function scanAndTag() {
+        if (!document.body || document.hidden) return;
+
+        pruneAndRevalidate();
+        checkedThisScan.clear();
+
+        let links;
+        try {
+            links = document.querySelectorAll(CANDIDATE_LINK_SELECTOR);
+        } catch (e) {
+            // Extremely old engine fallback; selector is a plain 'a[href]' today.
+            links = document.getElementsByTagName('a');
+        }
+
+        for (const link of links) {
+            if (!link.isConnected) continue;
+            if (link.closest('.' + HIDDEN_CLASS)) continue;
+
+            let wrapper = linkToWrapper.get(link);
+            if (wrapper === null) continue;
+            if (wrapper && (!wrapper.isConnected || !wrapper.contains(link))) {
+                linkToWrapper.delete(link);
+                wrapper = undefined;
+            }
+
+            if (wrapper === undefined) {
+                const href = (link.getAttribute('href') || '').toLowerCase();
+                // Don't cache this rejection: a skeleton link may become card-like later.
+                if (!href.includes('/item/') && !isPromoCardLink(link)) continue;
+
+                // Not laid out yet (skeleton / hidden tab): try again on a later scan.
+                if (link.getClientRects().length === 0) continue;
+
+                const resolved = getCardWrapper(link);
+                if (
+                    !resolved ||
+                    resolved === document.body ||
+                    resolved === document.documentElement ||
+                    resolved.contains(btn) ||
+                    countDistinctItemIds(resolved) > 1
+                ) {
+                    linkToWrapper.set(link, null);
+                    continue;
+                }
+
+                wrapper = resolved;
+                linkToWrapper.set(link, wrapper);
+            }
+
+            if (matchedWrappers.has(wrapper) || checkedThisScan.has(wrapper)) continue;
+            checkedThisScan.add(wrapper);
+
+            if (shouldHide(wrapper)) {
+                matchedWrappers.add(wrapper);
+                wrapper.classList.add(HIDDEN_CLASS);
+            }
+        }
+
+        updateButtonUI();
+    }
+
+    let scanTimer = 0;
+    function scheduleScan(delay) {
+        if (scanTimer) clearTimeout(scanTimer);
+        scanTimer = setTimeout(() => {
+            scanTimer = 0;
+            scanAndTag();
+        }, delay);
+    }
+
+    function start() {
+        if (!document.body) return;
+        document.body.appendChild(controls);
+        updateButtonUI();
+        scanAndTag();
+
+        const observer = new MutationObserver(() => scheduleScan(250));
+        observer.observe(document.documentElement, { childList: true, subtree: true });
+
+        setInterval(() => {
+            if (!document.hidden) scanAndTag();
+        }, SCAN_INTERVAL_MS);
+    }
+
+    if (document.body) start();
+    else window.addEventListener('DOMContentLoaded', start, { once: true });
+})();
