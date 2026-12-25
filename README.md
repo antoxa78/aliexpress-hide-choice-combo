@@ -36,7 +36,7 @@ After reloading AliExpress, the following floating controls appear in the bottom
 
 | Target | Signal |
 | --- | --- |
-| Choice cards | Choice badge `<img>` (known asset hash / `titleIcon` + `110x42`) |
+| Choice / Choice+ cards | Choice title badge `<img>` (class `titleIcon`, known asset hash, keyworded alt/src) |
 | Combo / Bundle / Choice text | Whole-word keywords (EN / RU / HE) |
 | Bundle deal cards | URL parts: `bundle`, `ssr/300000`, `sourcetype=560`, `sourcetype=620`, `channel=choice` |
 | Picks / recommendations | URL part: `sourcetype=570` |
@@ -52,5 +52,5 @@ The script rescans on DOM mutations and every 1.5 seconds to catch lazy-loaded c
 ## Notes
 
 - The script is `@grant none`; it runs in page context and uses plain `fetch()` against `raw.githubusercontent.com` for the background update check. If GitHub is unreachable, the check fails silently and the update button stays hidden.
-- The Choice badge asset hash (`S135d2af8d57840b28092ceba069bdb6c4`) is also matched by class/shape if AliExpress changes it.
+- The Choice badge is detected via the `titleIcon` class (covers localized `Choice` / `Choice+` assets even when AliExpress changes the hash or dimensions), plus known asset matching and keyworded alt/src as fallbacks.
 - The script intentionally leaves non-Choice sponsored/ad cards visible unless they match one of the rules above.

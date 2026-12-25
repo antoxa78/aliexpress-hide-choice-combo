@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AliExpress - Hide Choice & Combo Deals (Fixed)
 // @namespace    http://tampermonkey.net/
-// @version      1.6
+// @version      1.7
 // @description  Hides AliExpress Choice, Combo, Bundle deals, and picks listings with a floating toggle button, automatic GitHub update badge, and live debug.
 // @match        *://*.aliexpress.com/*
 // @match        *://*.aliexpress.ru/*
@@ -27,14 +27,15 @@
     const CONTROLS_ID = 'ae-filter-controls';
     const SCAN_INTERVAL_MS = 1500;
 
-    const SCRIPT_VERSION = '1.6';
+    const SCRIPT_VERSION = '1.7';
     const UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
     const UPDATE_CHECK_MIN_INTERVAL_MS = 30 * 60 * 1000;
     const RAW_SCRIPT_URL = 'https://raw.githubusercontent.com/antoxa78/aliexpress-hide-choice-combo/main/aliexpress-hide-choice-combo.user.js';
 
-    // AliExpress renders the Choice badge as a title icon with an empty alt and a
-    // hash-only URL, e.g. .../kf/S135d2af8d57840b28092ceba069bdb6c4/110x42.png
-    // Neither the DOM text nor the URL contains the word "Choice".
+    // AliExpress renders the Choice / Choice+ badge as a title icon with an empty alt
+    // and a hash-only URL, e.g. .../kf/S135d2af.../110x42.png or .../kf/Sae0c0600....png
+    // (asset hash, format and dimensions vary by locale/campaign). The DOM text and
+    // URL never contain the word "Choice"; the titleIcon class is the reliable signal.
     const CHOICE_BADGE_ASSET = 'S135d2af8d57840b28092ceba069bdb6c4';
 
     // Limits for the generic card-wrapper walk (used outside the main search grid).
@@ -291,9 +292,9 @@
 
         if (/(?:choice|combo|bundle)/i.test(meta)) return true;
         if (src.includes(CHOICE_BADGE_ASSET)) return true;
-        // Current Choice title badge: <img class="...titleIcon..." src=".../110x42.png">
-        if (/titleIcon/i.test(cls) && /110x42/i.test(src)) return true;
-        if (/titleIcon/i.test(cls) && img.naturalWidth === 110 && img.naturalHeight === 42) return true;
+        // Choice / Choice+ title badge slot: <img class="...titleIcon..." alt="" aria-hidden="true">.
+        // Asset hashes/dimensions change (e.g. localized Choice+ badge), so trust the class.
+        if (/titleIcon/i.test(cls)) return true;
         return false;
     }
 
