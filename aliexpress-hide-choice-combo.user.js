@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         AliExpress - Hide Choice & Combo Deals (Fixed)
 // @namespace    http://tampermonkey.net/
-// @version      1.5
-// @description  Hides AliExpress Choice, Combo, Bundle deals, and picks listings with a floating toggle button, GitHub update checker, and live debug.
+// @version      1.6
+// @description  Hides AliExpress Choice, Combo, Bundle deals, and picks listings with a floating toggle button, automatic GitHub update badge, and live debug.
 // @match        *://*.aliexpress.com/*
 // @match        *://*.aliexpress.ru/*
 // @grant        none
@@ -27,8 +27,9 @@
     const CONTROLS_ID = 'ae-filter-controls';
     const SCAN_INTERVAL_MS = 1500;
 
-    const SCRIPT_VERSION = '1.5';
-    const GITHUB_REPO_URL = 'https://github.com/antoxa78/aliexpress-hide-choice-combo';
+    const SCRIPT_VERSION = '1.6';
+    const UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
+    const UPDATE_CHECK_MIN_INTERVAL_MS = 30 * 60 * 1000;
     const RAW_SCRIPT_URL = 'https://raw.githubusercontent.com/antoxa78/aliexpress-hide-choice-combo/main/aliexpress-hide-choice-combo.user.js';
 
     // AliExpress renders the Choice badge as a title icon with an empty alt and a
@@ -44,10 +45,10 @@
     // Keywords are matched as whole words/phrases (Unicode-aware) in card text and labels.
     // "choice of ..." is explicitly ignored below to avoid hiding cards that just mention it in copy.
     const BLOCKED_TEXT_RE = new RegExp(
-        '(?:^|[^\\p{L}])' +
+        '(?:^|[^\\p{L}\\p{N}])' +
         '(?:choice|combos?|bundles?|kombo|комбо|קומבו|מארז(?:ים)?)' +
-        '(?=$|[^\\p{L}])' +
-        '|(?:^|[^\\p{L}])3\\s+from(?=$|[^\\p{L}])',
+        '(?=$|[^\\p{L}\\p{N}])' +
+        '|(?:^|[^\\p{L}\\p{N}.])3\\s+from(?=$|[^\\p{L}\\p{N}])',
         'iu'
     );
 
@@ -122,19 +123,21 @@
     const updateBtn = document.createElement('button');
     updateBtn.id = UPDATE_BTN_ID;
     updateBtn.type = 'button';
+    updateBtn.hidden = true;
+    updateBtn.setAttribute('aria-live', 'polite');
     Object.assign(updateBtn.style, {
+        display: 'none',
         padding: '10px 12px',
         borderRadius: '8px',
         border: '1px solid rgba(255,255,255,0.2)',
         color: '#fff',
-        backgroundColor: '#3c4043',
+        backgroundColor: '#1a73e8',
         fontFamily: 'inherit',
         fontSize: '13px',
         fontWeight: '600',
         cursor: 'pointer',
         boxShadow: '0 4px 12px rgba(0,0,0,0.25)',
-        whiteSpace: 'nowrap',
-        minWidth: '86px'
+        whiteSpace: 'nowrap'
     });
 
     controls.appendChild(btn);
@@ -159,17 +162,27 @@
         updateButtonUI();
     });
 
-    // --- Check for updates from GitHub ---
+    // --- Silent update check (the update button only appears when GitHub has a newer version) ---
 
-    let updateResetTimer = 0;
+    let availableUpdate = null;
+    let lastUpdateCheck = 0;
+    let updateCheckPromise = null;
 
-    function setUpdateButton(text, tooltip) {
-        updateBtn.textContent = text;
-        updateBtn.title = tooltip || '';
+    function setUpdateButtonVisible(visible) {
+        updateBtn.hidden = !visible;
+        updateBtn.style.display = visible ? '' : 'none';
     }
 
-    function resetUpdateButton() {
-        setUpdateButton('↻ Update', `Check for updates on GitHub (installed: v${SCRIPT_VERSION})`);
+    function showUpdateButton(version) {
+        availableUpdate = version;
+        updateBtn.textContent = `↑ Update v${version}`;
+        updateBtn.title = `Update available: v${version} (installed: v${SCRIPT_VERSION}) — click to open the GitHub update page`;
+        setUpdateButtonVisible(true);
+    }
+
+    function hideUpdateButton() {
+        availableUpdate = null;
+        setUpdateButtonVisible(false);
     }
 
     function parseVersionParts(version) {
@@ -191,48 +204,53 @@
         return false;
     }
 
-    async function checkForUpdates() {
-        if (updateBtn.disabled) return;
-        updateBtn.disabled = true;
-        updateBtn.style.opacity = '0.75';
-        clearTimeout(updateResetTimer);
-        setUpdateButton('Checking…', 'Fetching latest version from GitHub…');
-
+    async function fetchLatestVersion() {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 10000);
         try {
-            const response = await fetch(`${RAW_SCRIPT_URL}?t=${Date.now()}`, { cache: 'no-store' });
+            const response = await fetch(`${RAW_SCRIPT_URL}?t=${Date.now()}`, {
+                cache: 'no-store',
+                signal: controller.signal
+            });
             if (!response.ok) throw new Error(`HTTP ${response.status}`);
             const source = await response.text();
             const match = source.match(/^\/\/\s*@version\s+([^\s]+)/m);
             if (!match) throw new Error('No @version found in remote script');
-            const remoteVersion = match[1].trim();
-
-            if (isVersionNewer(remoteVersion, SCRIPT_VERSION)) {
-                const shouldUpdate = window.confirm(
-                    `Update available: v${remoteVersion} (installed: v${SCRIPT_VERSION}).\n\n` +
-                    'Open the update page from GitHub?'
-                );
-                if (shouldUpdate) {
-                    setUpdateButton(`↑ v${remoteVersion}`, 'Opening GitHub update page…');
-                    window.open(`${RAW_SCRIPT_URL}?t=${Date.now()}`, '_blank', 'noopener');
-                } else {
-                    resetUpdateButton();
-                }
-            } else {
-                setUpdateButton(`✓ v${SCRIPT_VERSION} up to date`, `Latest version on GitHub: v${remoteVersion}`);
-                updateResetTimer = setTimeout(resetUpdateButton, 3500);
-            }
-        } catch (err) {
-            console.warn('[AE Choice/Combo filter] Update check failed:', err);
-            setUpdateButton('⚠ Check failed', `Could not check ${GITHUB_REPO_URL}: ${err && err.message ? err.message : err}`);
-            updateResetTimer = setTimeout(resetUpdateButton, 4500);
+            return match[1].trim();
         } finally {
-            updateBtn.disabled = false;
-            updateBtn.style.opacity = '';
+            clearTimeout(timeoutId);
         }
     }
 
-    updateBtn.addEventListener('click', checkForUpdates);
-    resetUpdateButton();
+    function checkForUpdates() {
+        if (updateCheckPromise) return updateCheckPromise;
+        if (Date.now() - lastUpdateCheck < UPDATE_CHECK_MIN_INTERVAL_MS) return Promise.resolve();
+        lastUpdateCheck = Date.now();
+
+        updateCheckPromise = (async () => {
+            try {
+                const remoteVersion = await fetchLatestVersion();
+                if (isVersionNewer(remoteVersion, SCRIPT_VERSION)) {
+                    showUpdateButton(remoteVersion);
+                } else {
+                    hideUpdateButton();
+                }
+            } catch (err) {
+                // Offline / GitHub unavailable: keep the UI clean and retry later.
+                console.warn('[AE Choice/Combo filter] Update check failed:', err);
+            } finally {
+                updateCheckPromise = null;
+            }
+        })();
+        return updateCheckPromise;
+    }
+
+    updateBtn.addEventListener('click', () => {
+        if (!availableUpdate) return;
+        window.open(`${RAW_SCRIPT_URL}?t=${Date.now()}`, '_blank', 'noopener');
+    });
+
+    hideUpdateButton();
 
     // --- Detection helpers ---
 
@@ -338,6 +356,18 @@
         return false;
     }
 
+    function looksLikeListContainer(el) {
+        if (!el || el.nodeType !== 1) return false;
+        try {
+            if (el.matches('[role="list"], [role="grid"], [role="feed"]')) return true;
+            const cs = getComputedStyle(el);
+            if (cs.display === 'grid' || cs.display === 'inline-grid') return true;
+            const cls = typeof el.className === 'string' ? el.className : '';
+            if (/(?:^|[-_])list(?:$|[-_])|gallery|results?/i.test(`${el.id || ''} ${cls}`)) return true;
+        } catch (e) { /* ignore */ }
+        return false;
+    }
+
     function getCardWrapper(link) {
         // Main search grid: the cell wrapper has a stable semantic class.
         const known = link.closest('[class*="search-item-card-wrapper"]');
@@ -353,9 +383,14 @@
             if (parent.contains(btn)) break;
             if (countDistinctItemIds(parent) > 1) break;
             if (parentLooksLikeList(parent)) break;
+            if (looksLikeListContainer(parent)) break;
 
-            const rect = parent.getBoundingClientRect();
-            if (rect.width > MAX_CARD_WIDTH || rect.height > MAX_CARD_HEIGHT) break;
+            // A wrapper with only one element child is just a pass-through container
+            // (card shell around the link), so its pixel size is not a reason to stop.
+            if (parent.children.length !== 1) {
+                const rect = parent.getBoundingClientRect();
+                if (rect.width > MAX_CARD_WIDTH || rect.height > MAX_CARD_HEIGHT) break;
+            }
 
             cur = parent;
         }
@@ -464,6 +499,13 @@
         document.body.appendChild(controls);
         updateButtonUI();
         scanAndTag();
+        checkForUpdates();
+
+        document.addEventListener('visibilitychange', () => {
+            if (document.hidden) return;
+            scheduleScan(0);
+            checkForUpdates();
+        });
 
         const observer = new MutationObserver(() => scheduleScan(250));
         observer.observe(document.documentElement, { childList: true, subtree: true });
@@ -471,6 +513,8 @@
         setInterval(() => {
             if (!document.hidden) scanAndTag();
         }, SCAN_INTERVAL_MS);
+
+        setInterval(checkForUpdates, UPDATE_CHECK_INTERVAL_MS);
     }
 
     if (document.body) start();
