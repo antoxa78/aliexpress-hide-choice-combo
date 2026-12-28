@@ -9,7 +9,7 @@ A Tampermonkey / Violentmonkey userscript that hides AliExpress **Choice**, **Co
 - Hides **picks / recommendation** cards (`sourceType=570`), such as the "Essential Picks" grid on Bundle Deals pages.
 - Supports English, Russian, and Hebrew keywords (`choice`, `combo`, `bundle`, `kombo`, `комбо`, `קומבו`, `מארז`). Product titles are not matched against keywords.
 - Floating controls in the bottom-right corner:
-  - Toggle button with a live hidden-card counter (`Choice/Combo: Hidden (N)` / `Shown (N)`).
+  - Separate **Choice** and **Combo** toggles, each with its own card counter (`Choice: Hidden (N)`, `Combo: Shown (N)`).
   - **Automatic update badge** — the script silently checks GitHub and only shows a blue `↑ Update vX.Y` button when a newer version exists. Clicking it opens the Tampermonkey update page; when you're up to date the button is not shown at all.
 - Automatic update checks through Tampermonkey's `@updateURL` / `@downloadURL` metadata.
 - Uses a CSS class with `!important` so site re-renders cannot overwrite the hidden state.
@@ -29,7 +29,10 @@ A Tampermonkey / Violentmonkey userscript that hides AliExpress **Choice**, **Co
 
 After reloading AliExpress, the following floating controls appear in the bottom-right corner:
 
-- **Choice/Combo: Hidden (N)** — click to toggle hiding on/off. The preference is stored in a cookie scoped to `.aliexpress.com` / `.aliexpress.ru` / `.aliexpress.us` (`ae_hide_choice_combo_enabled`), so it is shared across `www.aliexpress.com`, `he.aliexpress.com`, and other AliExpress subdomains — toggling **Shown** on the main page stays **Shown** after navigating to an item page. `localStorage` is kept in sync as a fallback and open tabs update from the shared cookie. If the button reads **Shown**, hiding is currently off — click it once.
+- **Choice: Hidden / Shown (N)** — Choice and Choice+ listings (badge, `titleIcon` image, `channel=choice`).
+- **Combo: Hidden / Shown (N)** — Combo, Bundle, `מארז`, "3 from" and pick listings (including `sourceType=560` / `620` / `570`).
+
+Each toggle works on its own. A card that is both Choice and Combo stays hidden while either matching toggle is on. Settings are stored in cookies (`ae_hide_choice_enabled`, `ae_hide_combo_enabled`) scoped to `.aliexpress.com` / `.aliexpress.ru` / `.aliexpress.us`, so they are shared across subdomains, with `localStorage` as a fallback. The single setting from v1.x is carried over to both.
 - **↑ Update vX.Y** — appears only when the GitHub raw script has a newer `@version` than the installed one. Clicking it opens the GitHub/Tampermonkey update prompt in a new tab. When no update is available, the button stays hidden (`display: none`). The check runs silently on page load, every 6 hours, and when returning to the tab (throttled to once per 30 minutes per subdomain, across page loads).
 
 ## How detection works
@@ -53,6 +56,6 @@ The script rescans on DOM mutations and every 1.5 seconds to catch lazy-loaded c
 ## Notes
 
 - The script is `@grant none`; it runs in page context and uses plain `fetch()` against `raw.githubusercontent.com` for the background update check. If GitHub is unreachable, the check fails silently and the update button stays hidden.
-- The on/off preference is shared across AliExpress subdomains via a first-party cookie (`.aliexpress.com` / `.aliexpress.ru` / `.aliexpress.us`). On first run after upgrading from an older version, an existing per-subdomain `localStorage` value is migrated into the shared cookie; the shared cookie takes precedence afterwards. On non-AliExpress domains (local test fixtures), `localStorage` is used alone.
+- The on/off preferences are shared across AliExpress subdomains via a first-party cookie (`.aliexpress.com` / `.aliexpress.ru` / `.aliexpress.us`). On first run after upgrading from an older version, an existing v1.x setting is copied to both new preferences; the shared cookies take precedence afterwards. On non-AliExpress domains (local test fixtures), `localStorage` is used alone.
 - The Choice badge is detected via the `titleIcon` class (covers localized `Choice` / `Choice+` assets even when AliExpress changes the hash or dimensions), plus known asset matching and badge-name alt/title or keyworded class/src as fallbacks.
 - The script intentionally leaves non-Choice sponsored/ad cards visible unless they match one of the rules above.

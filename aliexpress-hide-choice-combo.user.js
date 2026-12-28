@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         AliExpress - Hide Choice & Combo Deals (Fixed)
 // @namespace    http://tampermonkey.net/
-// @version      1.9
-// @description  Hides AliExpress Choice, Combo, Bundle deals, and picks listings with a floating toggle button and an automatic GitHub update badge.
+// @version      2.0
+// @description  Hides AliExpress Choice, Combo, Bundle deals, and picks listings with a separate floating toggles for Choice and Combo, and an automatic GitHub update badge.
 // @match        *://*.aliexpress.com/*
 // @match        *://*.aliexpress.ru/*
 // @match        *://*.aliexpress.us/*
@@ -20,10 +20,16 @@
     if (window.__aeChoiceComboFilterLoaded) return;
     window.__aeChoiceComboFilterLoaded = true;
 
-    const STORAGE_KEY = 'ae_hide_choice_combo_enabled';
-    const HIDDEN_CLASS = 'ae-choice-combo-hidden';
-    const ROOT_CLASS = 'ae-choice-combo-hiding';
-    const BTN_ID = 'ae-filter-toggle-btn';
+    // Single on/off setting of v1.x, used as the default for both new toggles.
+    const LEGACY_KEY = 'ae_hide_choice_combo_enabled';
+    const TYPES = {
+        choice: { label: 'Choice', key: 'ae_hide_choice_enabled', btnId: 'ae-filter-choice-btn' },
+        combo: { label: 'Combo', key: 'ae_hide_combo_enabled', btnId: 'ae-filter-combo-btn' }
+    };
+    const TYPE_NAMES = Object.keys(TYPES);
+    const hiddenClass = type => `ae-${type}-hidden`;
+    const rootClass = type => `ae-hiding-${type}`;
+    const MATCHED_CLASS = 'ae-filter-matched';
     const UPDATE_BTN_ID = 'ae-filter-update-btn';
     const CONTROLS_ID = 'ae-filter-controls';
     const SCAN_INTERVAL_MS = 1500;
@@ -50,11 +56,13 @@
     // Keywords are matched as whole words, and only in short badge-like labels
     // (never in product titles). "choice of ..." is ignored.
     const MAX_BADGE_LENGTH = 30;
-    const BLOCKED_TEXT_RE = /(?:^|[^\p{L}\p{N}])(?:choice|combos?|bundles?|kombo|комбо|קומבו)(?=$|[^\p{L}\p{N}])|^3\s+from(?=$|[^\p{L}\p{N}])/iu;
+    const CHOICE_TEXT_RE = /(?:^|[^\p{L}\p{N}])choice(?=$|[^\p{L}\p{N}])/iu;
+    const COMBO_TEXT_RE = /(?:^|[^\p{L}\p{N}])(?:combos?|bundles?|kombo|комбо|קומבו)(?=$|[^\p{L}\p{N}])|^3\s+from(?=$|[^\p{L}\p{N}])/iu;
     // "מארז" is an ordinary word for a pack, so it only counts as the whole label.
     const BLOCKED_EXACT_RE = /^מארז(?:ים)?$/u;
     // alt / title often repeat the product title, so they must be a badge name exactly.
-    const BLOCKED_LABEL_RE = /^(?:choice\+?|(?:combo|bundle)s?(?:\s+deals?)?|kombo|комбо|קומבו|מארז(?:ים)?)$/iu;
+    const CHOICE_LABEL_RE = /^choice\+?$/iu;
+    const COMBO_LABEL_RE = /^(?:(?:combo|bundle)s?(?:\s+deals?)?|kombo|комбо|קומבו|מארז(?:ים)?)$/iu;
     const TITLE_SELECTOR = 'h1, h2, h3, h4, h5, h6, [class*="title" i]';
 
     // Removed "aff_fcid": affiliate links add it to ordinary product URLs, which hid everything.
@@ -84,11 +92,11 @@
         return location.protocol === 'https:' || location.protocol === 'http:';
     }
 
-    function readSharedCookie() {
+    function readSharedCookie(key) {
         if (!cookiesSupported()) return null;
         try {
             const match = document.cookie.match(
-                new RegExp('(?:^|;\\s*)' + STORAGE_KEY + '=(true|false)(?:;|$)')
+                new RegExp('(?:^|;\\s*)' + key + '=(true|false)(?:;|$)')
             );
             return match ? match[1] : null;
         } catch (e) {
@@ -96,54 +104,44 @@
         }
     }
 
-    function writeSharedCookie(value) {
+    function writeSharedCookie(key, value) {
         if (!cookiesSupported()) return;
         try {
             const domain = getSharedCookieDomain();
-            let cookie = `${STORAGE_KEY}=${value}; path=/; max-age=${SHARED_COOKIE_MAX_AGE}; SameSite=Lax`;
+            let cookie = `${key}=${value}; path=/; max-age=${SHARED_COOKIE_MAX_AGE}; SameSite=Lax`;
             if (domain) cookie += `; domain=${domain}`;
             if (location.protocol === 'https:') cookie += '; Secure';
             document.cookie = cookie;
         } catch (e) { /* cookies unavailable */ }
     }
 
-    function readLocalPreference() {
+    function readLocalPreference(key) {
         try {
-            const value = localStorage.getItem(STORAGE_KEY);
+            const value = localStorage.getItem(key);
             return value === 'true' || value === 'false' ? value : null;
         } catch (e) {
             return null;
         }
     }
 
-    function loadEnabledState() {
-        const cookieValue = readSharedCookie();
-        const localValue = readLocalPreference();
-
-        if (cookieValue !== null) {
-            // Shared cookie wins; keep this origin's localStorage in sync.
-            if (localValue !== cookieValue) {
-                try { localStorage.setItem(STORAGE_KEY, cookieValue); } catch (e) { /* ignore */ }
-            }
-            return cookieValue !== 'false';
-        }
-        if (localValue !== null) {
-            // Migrate an existing per-subdomain preference into the shared cookie.
-            writeSharedCookie(localValue);
-            return localValue !== 'false';
-        }
-        return true;
+    function saveState(type, hiding) {
+        const { key } = TYPES[type];
+        writeSharedCookie(key, String(hiding));
+        try { localStorage.setItem(key, String(hiding)); } catch (e) { /* ignore */ }
     }
 
-    function saveEnabledState(hiding) {
-        const value = String(hiding);
-        writeSharedCookie(value);
-        try { localStorage.setItem(STORAGE_KEY, value); } catch (e) { /* ignore */ }
+    function loadState(type) {
+        const { key } = TYPES[type];
+        const value = readSharedCookie(key) ?? readLocalPreference(key)
+            ?? readSharedCookie(LEGACY_KEY) ?? readLocalPreference(LEGACY_KEY) ?? 'true';
+        saveState(type, value !== 'false');
+        return value !== 'false';
     }
 
-    let isHiding = loadEnabledState();
+    const hiding = {};
+    for (const type of TYPE_NAMES) hiding[type] = loadState(type);
 
-    const matchedWrappers = new Set();
+    const matchedWrappers = new Map(); // wrapper -> Set of types
     const linkToWrapper = new WeakMap();
     const rejectedUntil = new WeakMap();
     const checkedThisScan = new Set();
@@ -151,12 +149,14 @@
     // Hide via a class + root-level stylesheet rule instead of inline style.display:
     // React re-renders can overwrite inline styles, and restoring them to '' breaks site styles.
     const style = document.createElement('style');
-    style.textContent = `html.${ROOT_CLASS} .${HIDDEN_CLASS}{display:none !important;}`;
+    style.textContent = TYPE_NAMES
+        .map(type => `html.${rootClass(type)} .${hiddenClass(type)}{display:none !important;}`)
+        .join('');
     (document.head || document.documentElement).appendChild(style);
-    document.documentElement.classList.toggle(ROOT_CLASS, isHiding);
+    for (const type of TYPE_NAMES) document.documentElement.classList.toggle(rootClass(type), hiding[type]);
 
     // --- Floating Controls (hide toggle + update checker) ---
-    for (const id of [CONTROLS_ID, BTN_ID, UPDATE_BTN_ID]) {
+    for (const id of [CONTROLS_ID, UPDATE_BTN_ID]) {
         const oldEl = document.getElementById(id);
         if (oldEl) oldEl.remove();
     }
@@ -169,26 +169,34 @@
         right: '20px',
         zIndex: '999999',
         display: 'flex',
+        flexWrap: 'wrap',
+        justifyContent: 'flex-end',
+        maxWidth: 'calc(100vw - 40px)',
         alignItems: 'center',
         gap: '8px',
         fontFamily: 'system-ui, -apple-system, sans-serif'
     });
 
-    const btn = document.createElement('button');
-    btn.id = BTN_ID;
-    btn.type = 'button';
-    Object.assign(btn.style, {
-        padding: '10px 14px',
-        borderRadius: '8px',
-        border: '1px solid rgba(255,255,255,0.2)',
-        color: '#fff',
-        fontFamily: 'inherit',
-        fontSize: '13px',
-        fontWeight: '600',
-        cursor: 'pointer',
-        boxShadow: '0 4px 12px rgba(0,0,0,0.25)',
-        whiteSpace: 'nowrap'
-    });
+    const buttons = {};
+    for (const type of TYPE_NAMES) {
+        const button = document.createElement('button');
+        button.id = TYPES[type].btnId;
+        button.type = 'button';
+        Object.assign(button.style, {
+            padding: '10px 14px',
+            borderRadius: '8px',
+            border: '1px solid rgba(255,255,255,0.2)',
+            color: '#fff',
+            fontFamily: 'inherit',
+            fontSize: '13px',
+            fontWeight: '600',
+            cursor: 'pointer',
+            boxShadow: '0 4px 12px rgba(0,0,0,0.25)',
+            whiteSpace: 'nowrap'
+        });
+        buttons[type] = button;
+        controls.appendChild(button);
+    }
 
     const updateBtn = document.createElement('button');
     updateBtn.id = UPDATE_BTN_ID;
@@ -210,38 +218,43 @@
         whiteSpace: 'nowrap'
     });
 
-    controls.appendChild(btn);
     controls.appendChild(updateBtn);
 
     function updateButtonUI() {
-        const count = matchedWrappers.size;
-        const label = `Choice/Combo: ${isHiding ? 'Hidden' : 'Shown'} (${count})`;
-        // Writing unchanged text would still trigger the MutationObserver and loop.
-        if (btn.textContent !== label) btn.textContent = label;
-        btn.style.backgroundColor = isHiding ? '#d93025' : '#1e8e3e';
-        btn.title = 'Toggle hiding of AliExpress Choice / Combo / Bundle listings';
-        btn.setAttribute('aria-pressed', String(isHiding));
+        for (const type of TYPE_NAMES) {
+            let count = 0;
+            for (const types of matchedWrappers.values()) if (types.has(type)) count++;
+            const button = buttons[type];
+            const label = `${TYPES[type].label}: ${hiding[type] ? 'Hidden' : 'Shown'} (${count})`;
+            // Writing unchanged text would still trigger the MutationObserver and loop.
+            if (button.textContent !== label) button.textContent = label;
+            button.style.backgroundColor = hiding[type] ? '#d93025' : '#1e8e3e';
+            button.title = `Toggle hiding of AliExpress ${TYPES[type].label} listings`;
+            button.setAttribute('aria-pressed', String(hiding[type]));
+        }
     }
 
-    btn.addEventListener('click', () => {
-        isHiding = !isHiding;
-        saveEnabledState(isHiding);
-        document.documentElement.classList.toggle(ROOT_CLASS, isHiding);
+    function applyHidingState(type, value) {
+        if (hiding[type] === value) return;
+        hiding[type] = value;
+        try { localStorage.setItem(TYPES[type].key, String(value)); } catch (e) { /* ignore */ }
+        document.documentElement.classList.toggle(rootClass(type), value);
         updateButtonUI();
-    });
+    }
 
-    function applySharedHidingState(hiding) {
-        if (isHiding === hiding) return;
-        isHiding = hiding;
-        try { localStorage.setItem(STORAGE_KEY, String(isHiding)); } catch (e) { /* ignore */ }
-        document.documentElement.classList.toggle(ROOT_CLASS, isHiding);
-        updateButtonUI();
+    for (const type of TYPE_NAMES) {
+        buttons[type].addEventListener('click', () => {
+            const value = !hiding[type];
+            saveState(type, value);
+            applyHidingState(type, value);
+        });
     }
 
     function syncWithSharedCookie() {
-        const cookieValue = readSharedCookie();
-        if (cookieValue === null) return;
-        applySharedHidingState(cookieValue !== 'false');
+        for (const type of TYPE_NAMES) {
+            const value = readSharedCookie(TYPES[type].key);
+            if (value !== null) applyHidingState(type, value !== 'false');
+        }
     }
 
     // --- Silent update check (the update button only appears when GitHub has a newer version) ---
@@ -354,20 +367,21 @@
 
     // --- Detection helpers ---
 
-    function isBlockedHref(href) {
+    function hrefTypes(href) {
+        const types = [];
         let url;
         try {
             url = new URL(href, location.href);
         } catch (e) {
-            return false;
+            return types;
         }
-        if (BLOCKED_PATH_RE.test(url.pathname)) return true;
+        if (BLOCKED_PATH_RE.test(url.pathname)) types.push('combo');
         for (const [key, value] of url.searchParams) {
             const name = key.toLowerCase();
-            if (name === 'sourcetype' && BLOCKED_SOURCE_TYPES.includes(value)) return true;
-            if (name === 'channel' && value.toLowerCase() === 'choice') return true;
+            if (name === 'sourcetype' && BLOCKED_SOURCE_TYPES.includes(value)) types.push('combo');
+            if (name === 'channel' && value.toLowerCase() === 'choice') types.push('choice');
         }
-        return false;
+        return types;
     }
 
     function getItemId(href) {
@@ -393,60 +407,66 @@
         return String(raw || '').replace(/\s+/g, ' ').trim();
     }
 
-    function hasBlockedText(raw) {
+    function textTypes(raw) {
         const text = normalizeLabel(raw);
-        if (!text || text.length > MAX_BADGE_LENGTH) return false;
-        if (BLOCKED_EXACT_RE.test(text)) return true;
-        return BLOCKED_TEXT_RE.test(text.replace(/\bchoice\s+of\b/giu, ' ').trim());
+        const types = [];
+        if (!text || text.length > MAX_BADGE_LENGTH) return types;
+        if (CHOICE_TEXT_RE.test(text.replace(/\bchoice\s+of\b/giu, ' '))) types.push('choice');
+        if (BLOCKED_EXACT_RE.test(text) || COMBO_TEXT_RE.test(text)) types.push('combo');
+        return types;
     }
 
-    function isBlockedLabel(raw) {
-        return BLOCKED_LABEL_RE.test(normalizeLabel(raw));
+    function labelTypes(raw) {
+        const text = normalizeLabel(raw);
+        const types = [];
+        if (CHOICE_LABEL_RE.test(text)) types.push('choice');
+        if (COMBO_LABEL_RE.test(text)) types.push('combo');
+        return types;
     }
 
-    function isChoiceBadgeImage(img) {
+    function imageTypes(img) {
         const src = img.getAttribute('src') || '';
-        const alt = img.getAttribute('alt') || '';
-        const title = img.getAttribute('title') || '';
         const cls = typeof img.className === 'string' ? img.className : '';
+        const meta = `${src.startsWith('data:') ? '' : src} ${cls}`;
+        const types = [...labelTypes(img.getAttribute('alt')), ...labelTypes(img.getAttribute('title'))];
 
-        if (isBlockedLabel(alt) || isBlockedLabel(title)) return true;
+        if (/choice/i.test(meta) || src.includes(CHOICE_BADGE_ASSET)) types.push('choice');
         // "combo(?![a-z])" skips words such as "combobox".
-        if (/choice|bundle|combo(?![a-z])/i.test(`${src.startsWith('data:') ? '' : src} ${cls}`)) return true;
-        if (src.includes(CHOICE_BADGE_ASSET)) return true;
-        // Choice / Choice+ title badge slot: <img class="...titleIcon..." alt="" aria-hidden="true">.
-        // Asset hashes/dimensions change (e.g. localized Choice+ badge), so trust the class.
-        if (/titleIcon/i.test(cls)) return true;
-        return false;
+        if (/bundle|combo(?![a-z])/i.test(meta)) types.push('combo');
+        // Choice / Choice+ title badge slot. Asset hashes change, so trust the class,
+        // unless the image already identified itself as something else.
+        if (!types.length && /titleIcon/i.test(cls)) types.push('choice');
+        return types;
     }
 
-    function shouldHide(card) {
-        // 1. Links inside/around the card
-        const links = card.matches('a[href]') ? [card] : Array.from(card.querySelectorAll('a[href]'));
-        for (const a of links) {
-            const href = (a.getAttribute('href') || '').toLowerCase();
-            if (isBlockedHref(href)) return true;
+    function classify(card) {
+        const found = new Set();
+        const add = types => types.forEach(type => found.add(type));
+
+        const links = card.matches('a[href]') ? [card] : card.querySelectorAll('a[href]');
+        for (const a of links) add(hrefTypes(a.getAttribute('href') || ''));
+
+        for (const img of card.querySelectorAll('img')) add(imageTypes(img));
+
+        for (const el of card.querySelectorAll('[aria-label], [title]')) {
+            add(labelTypes(el.getAttribute('aria-label')));
+            add(labelTypes(el.getAttribute('title')));
         }
 
-        // 2. Image badges (Choice logo, keyworded alt/title/src)
-        const images = card.querySelectorAll('img');
-        for (const img of images) {
-            if (isChoiceBadgeImage(img)) return true;
-        }
-
-        // 3. aria-label / title attributes
-        const labeled = card.querySelectorAll('[aria-label], [title]');
-        for (const el of labeled) {
-            if (isBlockedLabel(el.getAttribute('aria-label')) || isBlockedLabel(el.getAttribute('title'))) return true;
-        }
-
-        // 4. Short badge text, skipping product titles and anything that contains one
+        // Short badge text, skipping product titles and anything that contains one.
         for (const el of [card, ...card.querySelectorAll('*')]) {
             if (el.closest(TITLE_SELECTOR) || el.querySelector(TITLE_SELECTOR)) continue;
-            if (hasBlockedText(el.textContent)) return true;
+            add(textTypes(el.textContent));
         }
 
-        return false;
+        return found;
+    }
+
+    function tagWrapper(wrapper, types) {
+        for (const type of TYPE_NAMES) wrapper.classList.toggle(hiddenClass(type), types.has(type));
+        wrapper.classList.toggle(MATCHED_CLASS, types.size > 0);
+        if (types.size) matchedWrappers.set(wrapper, types);
+        else matchedWrappers.delete(wrapper);
     }
 
     // --- Card wrapper resolution ---
@@ -469,7 +489,7 @@
                     key = 'item:' + id;
                     break;
                 }
-                if (href.includes('/ssr/') || isBlockedHref(href)) {
+                if (href.includes('/ssr/') || hrefTypes(href).length) {
                     // Each promo-card child gets its own key; bundle grids repeat the same URL.
                     key = 'promo:' + (promoIndex++);
                     break;
@@ -496,7 +516,7 @@
     function getCardWrapper(link) {
         // Main search grid: the cell wrapper has a stable semantic class.
         const known = link.closest('[class*="search-item-card-wrapper"]');
-        if (known && !known.contains(btn) && countDistinctItemIds(known) <= 1) {
+        if (known && !known.contains(controls) && countDistinctItemIds(known) <= 1) {
             return known;
         }
 
@@ -505,7 +525,7 @@
         for (let i = 0; i < MAX_UP_LEVELS; i++) {
             const parent = cur.parentElement;
             if (!parent || parent === document.body || parent === document.documentElement || parent.id === 'root') break;
-            if (parent.contains(btn)) break;
+            if (parent.contains(controls)) break;
             if (countDistinctItemIds(parent) > 1) break;
             if (parentLooksLikeList(parent)) break;
             if (looksLikeListContainer(parent)) break;
@@ -536,16 +556,10 @@
     // --- Scanning ---
 
     function pruneAndRevalidate() {
-        for (const wrapper of Array.from(matchedWrappers)) {
-            if (!wrapper.isConnected) {
-                matchedWrappers.delete(wrapper);
-                continue;
-            }
-            // Virtually recycled/updated containers can stop matching; unhide them.
-            if (!shouldHide(wrapper)) {
-                matchedWrappers.delete(wrapper);
-                wrapper.classList.remove(HIDDEN_CLASS);
-            }
+        for (const wrapper of Array.from(matchedWrappers.keys())) {
+            if (!wrapper.isConnected) matchedWrappers.delete(wrapper);
+            // Recycled containers can change type or stop matching.
+            else tagWrapper(wrapper, classify(wrapper));
         }
     }
 
@@ -567,7 +581,7 @@
 
         for (const link of links) {
             if (!link.isConnected) continue;
-            if (link.closest('.' + HIDDEN_CLASS)) continue;
+            if (link.closest('.' + MATCHED_CLASS)) continue;
 
             let wrapper = linkToWrapper.get(link);
             if (wrapper && (!wrapper.isConnected || !wrapper.contains(link))) {
@@ -589,7 +603,7 @@
                     !resolved ||
                     resolved === document.body ||
                     resolved === document.documentElement ||
-                    resolved.contains(btn) ||
+                    resolved.contains(controls) ||
                     countDistinctItemIds(resolved) > 1
                 ) {
                     rejectedUntil.set(link, Date.now() + REJECT_RETRY_MS);
@@ -603,10 +617,8 @@
             if (matchedWrappers.has(wrapper) || checkedThisScan.has(wrapper)) continue;
             checkedThisScan.add(wrapper);
 
-            if (shouldHide(wrapper)) {
-                matchedWrappers.add(wrapper);
-                wrapper.classList.add(HIDDEN_CLASS);
-            }
+            const types = classify(wrapper);
+            if (types.size) tagWrapper(wrapper, types);
         }
 
         updateButtonUI();
@@ -637,10 +649,10 @@
 
         // Same-origin tabs: mirror the toggle immediately through localStorage.
         window.addEventListener('storage', (event) => {
-            if (event.key !== STORAGE_KEY) return;
-            if (event.newValue !== 'true' && event.newValue !== 'false') return;
-            writeSharedCookie(event.newValue);
-            applySharedHidingState(event.newValue !== 'false');
+            const type = TYPE_NAMES.find(name => TYPES[name].key === event.key);
+            if (!type || (event.newValue !== 'true' && event.newValue !== 'false')) return;
+            writeSharedCookie(event.key, event.newValue);
+            applyHidingState(type, event.newValue !== 'false');
         });
 
         const observer = new MutationObserver(() => scheduleScan(250));
