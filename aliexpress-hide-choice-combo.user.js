@@ -1,10 +1,11 @@
 // ==UserScript==
 // @name         AliExpress - Hide Choice & Combo Deals (Fixed)
 // @namespace    http://tampermonkey.net/
-// @version      1.8
-// @description  Hides AliExpress Choice, Combo, Bundle deals, and picks listings with a floating toggle button, automatic GitHub update badge, and live debug.
+// @version      1.9
+// @description  Hides AliExpress Choice, Combo, Bundle deals, and picks listings with a floating toggle button and an automatic GitHub update badge.
 // @match        *://*.aliexpress.com/*
 // @match        *://*.aliexpress.ru/*
+// @match        *://*.aliexpress.us/*
 // @grant        none
 // @run-at       document-idle
 // @homepageURL  https://github.com/antoxa78/aliexpress-hide-choice-combo
@@ -28,7 +29,9 @@
     const SCAN_INTERVAL_MS = 1500;
 
     const SHARED_COOKIE_MAX_AGE = 31536000; // 1 year
-    const SCRIPT_VERSION = '1.8';
+    const SCRIPT_VERSION = typeof GM_info !== 'undefined' && GM_info.script ? GM_info.script.version : '';
+    const UPDATE_STATE_KEY = 'ae_filter_update_state';
+    const REJECT_RETRY_MS = 5000;
     const UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
     const UPDATE_CHECK_MIN_INTERVAL_MS = 30 * 60 * 1000;
     const RAW_SCRIPT_URL = 'https://raw.githubusercontent.com/antoxa78/aliexpress-hide-choice-combo/main/aliexpress-hide-choice-combo.user.js';
@@ -44,26 +47,20 @@
     const MAX_CARD_WIDTH = 760;
     const MAX_CARD_HEIGHT = 1100;
 
-    // Keywords are matched as whole words/phrases (Unicode-aware) in card text and labels.
-    // "choice of ..." is explicitly ignored below to avoid hiding cards that just mention it in copy.
-    const BLOCKED_TEXT_RE = new RegExp(
-        '(?:^|[^\\p{L}\\p{N}])' +
-        '(?:choice|combos?|bundles?|kombo|комбо|קומבו|מארז(?:ים)?)' +
-        '(?=$|[^\\p{L}\\p{N}])' +
-        '|(?:^|[^\\p{L}\\p{N}.])3\\s+from(?=$|[^\\p{L}\\p{N}])',
-        'iu'
-    );
+    // Keywords are matched as whole words, and only in short badge-like labels
+    // (never in product titles). "choice of ..." is ignored.
+    const MAX_BADGE_LENGTH = 30;
+    const BLOCKED_TEXT_RE = /(?:^|[^\p{L}\p{N}])(?:choice|combos?|bundles?|kombo|комбо|קומבו)(?=$|[^\p{L}\p{N}])|^3\s+from(?=$|[^\p{L}\p{N}])/iu;
+    // "מארז" is an ordinary word for a pack, so it only counts as the whole label.
+    const BLOCKED_EXACT_RE = /^מארז(?:ים)?$/u;
+    // alt / title often repeat the product title, so they must be a badge name exactly.
+    const BLOCKED_LABEL_RE = /^(?:choice\+?|(?:combo|bundle)s?(?:\s+deals?)?|kombo|комбо|קומבו|מארז(?:ים)?)$/iu;
+    const TITLE_SELECTOR = 'h1, h2, h3, h4, h5, h6, [class*="title" i]';
 
     // Removed "aff_fcid": affiliate links add it to ordinary product URLs, which hid everything.
-    // sourceType=570: "Essential Picks" / recommendation cards (e.g. the picks grid on Bundle Deals pages).
-    const BLOCKED_URL_PARTS = [
-        'bundle',
-        'ssr/300000',
-        'sourcetype=560',
-        'sourcetype=620',
-        'sourcetype=570',
-        'channel=choice'
-    ];
+    // sourceType=570: "Essential Picks" / recommendation cards.
+    const BLOCKED_PATH_RE = /bundle|\/ssr\/300000/i;
+    const BLOCKED_SOURCE_TYPES = ['560', '620', '570'];
 
     // Regular product cards link to /item/, but "Bundle deals" cards link to
     // /ssr/300000512/BundleDeals2?... and contain no /item/ link at all, and promo
@@ -80,7 +77,7 @@
         const host = location.hostname.toLowerCase();
         if (host === 'aliexpress.com' || host.endsWith('.aliexpress.com')) return '.aliexpress.com';
         if (host === 'aliexpress.ru' || host.endsWith('.aliexpress.ru')) return '.aliexpress.ru';
-        return '';
+        return host === 'aliexpress.us' || host.endsWith('.aliexpress.us') ? '.aliexpress.us' : '';
     }
 
     function cookiesSupported() {
@@ -148,6 +145,7 @@
 
     const matchedWrappers = new Set();
     const linkToWrapper = new WeakMap();
+    const rejectedUntil = new WeakMap();
     const checkedThisScan = new Set();
 
     // Hide via a class + root-level stylesheet rule instead of inline style.display:
@@ -217,9 +215,9 @@
 
     function updateButtonUI() {
         const count = matchedWrappers.size;
-        btn.textContent = isHiding
-            ? `Choice/Combo: Hidden (${count})`
-            : `Choice/Combo: Shown (${count})`;
+        const label = `Choice/Combo: ${isHiding ? 'Hidden' : 'Shown'} (${count})`;
+        // Writing unchanged text would still trigger the MutationObserver and loop.
+        if (btn.textContent !== label) btn.textContent = label;
         btn.style.backgroundColor = isHiding ? '#d93025' : '#1e8e3e';
         btn.title = 'Toggle hiding of AliExpress Choice / Combo / Bundle listings';
         btn.setAttribute('aria-pressed', String(isHiding));
@@ -306,23 +304,41 @@
         }
     }
 
+    function readUpdateState() {
+        try {
+            return JSON.parse(localStorage.getItem(UPDATE_STATE_KEY)) || {};
+        } catch (e) {
+            return {};
+        }
+    }
+
+    function applyRemoteVersion(version) {
+        if (version && isVersionNewer(version, SCRIPT_VERSION)) showUpdateButton(version);
+        else hideUpdateButton();
+    }
+
     function checkForUpdates() {
+        if (!SCRIPT_VERSION) return Promise.resolve();
         if (updateCheckPromise) return updateCheckPromise;
-        if (Date.now() - lastUpdateCheck < UPDATE_CHECK_MIN_INTERVAL_MS) return Promise.resolve();
+
+        const state = readUpdateState();
+        applyRemoteVersion(state.version);
+        const last = Math.max(lastUpdateCheck, Number(state.time) || 0);
+        if (Date.now() - last < UPDATE_CHECK_MIN_INTERVAL_MS) return Promise.resolve();
         lastUpdateCheck = Date.now();
 
         updateCheckPromise = (async () => {
+            let version = state.version;
             try {
-                const remoteVersion = await fetchLatestVersion();
-                if (isVersionNewer(remoteVersion, SCRIPT_VERSION)) {
-                    showUpdateButton(remoteVersion);
-                } else {
-                    hideUpdateButton();
-                }
+                version = await fetchLatestVersion();
+                applyRemoteVersion(version);
             } catch (err) {
-                // Offline / GitHub unavailable: keep the UI clean and retry later.
+                // Offline / GitHub unavailable: retry later.
                 console.warn('[AE Choice/Combo filter] Update check failed:', err);
             } finally {
+                try {
+                    localStorage.setItem(UPDATE_STATE_KEY, JSON.stringify({ time: lastUpdateCheck, version }));
+                } catch (e) { /* ignore */ }
                 updateCheckPromise = null;
             }
         })();
@@ -339,7 +355,19 @@
     // --- Detection helpers ---
 
     function isBlockedHref(href) {
-        return BLOCKED_URL_PARTS.some(part => href.includes(part));
+        let url;
+        try {
+            url = new URL(href, location.href);
+        } catch (e) {
+            return false;
+        }
+        if (BLOCKED_PATH_RE.test(url.pathname)) return true;
+        for (const [key, value] of url.searchParams) {
+            const name = key.toLowerCase();
+            if (name === 'sourcetype' && BLOCKED_SOURCE_TYPES.includes(value)) return true;
+            if (name === 'channel' && value.toLowerCase() === 'choice') return true;
+        }
+        return false;
     }
 
     function getItemId(href) {
@@ -361,9 +389,19 @@
         return ids.size;
     }
 
+    function normalizeLabel(raw) {
+        return String(raw || '').replace(/\s+/g, ' ').trim();
+    }
+
     function hasBlockedText(raw) {
-        const text = String(raw || '').replace(/\bchoice\s+of\b/giu, ' ');
-        return BLOCKED_TEXT_RE.test(text);
+        const text = normalizeLabel(raw);
+        if (!text || text.length > MAX_BADGE_LENGTH) return false;
+        if (BLOCKED_EXACT_RE.test(text)) return true;
+        return BLOCKED_TEXT_RE.test(text.replace(/\bchoice\s+of\b/giu, ' ').trim());
+    }
+
+    function isBlockedLabel(raw) {
+        return BLOCKED_LABEL_RE.test(normalizeLabel(raw));
     }
 
     function isChoiceBadgeImage(img) {
@@ -371,9 +409,10 @@
         const alt = img.getAttribute('alt') || '';
         const title = img.getAttribute('title') || '';
         const cls = typeof img.className === 'string' ? img.className : '';
-        const meta = `${src} ${alt} ${title} ${cls}`;
 
-        if (/(?:choice|combo|bundle)/i.test(meta)) return true;
+        if (isBlockedLabel(alt) || isBlockedLabel(title)) return true;
+        // "combo(?![a-z])" skips words such as "combobox".
+        if (/choice|bundle|combo(?![a-z])/i.test(`${src.startsWith('data:') ? '' : src} ${cls}`)) return true;
         if (src.includes(CHOICE_BADGE_ASSET)) return true;
         // Choice / Choice+ title badge slot: <img class="...titleIcon..." alt="" aria-hidden="true">.
         // Asset hashes/dimensions change (e.g. localized Choice+ badge), so trust the class.
@@ -398,12 +437,14 @@
         // 3. aria-label / title attributes
         const labeled = card.querySelectorAll('[aria-label], [title]');
         for (const el of labeled) {
-            const attrText = `${el.getAttribute('aria-label') || ''} ${el.getAttribute('title') || ''}`;
-            if (attrText.trim() && hasBlockedText(attrText)) return true;
+            if (isBlockedLabel(el.getAttribute('aria-label')) || isBlockedLabel(el.getAttribute('title'))) return true;
         }
 
-        // 4. Card text (textContent works for hidden/lazy cards too)
-        if (hasBlockedText(card.textContent || '')) return true;
+        // 4. Short badge text, skipping product titles and anything that contains one
+        for (const el of [card, ...card.querySelectorAll('*')]) {
+            if (el.closest(TITLE_SELECTOR) || el.querySelector(TITLE_SELECTOR)) continue;
+            if (hasBlockedText(el.textContent)) return true;
+        }
 
         return false;
     }
@@ -529,13 +570,13 @@
             if (link.closest('.' + HIDDEN_CLASS)) continue;
 
             let wrapper = linkToWrapper.get(link);
-            if (wrapper === null) continue;
             if (wrapper && (!wrapper.isConnected || !wrapper.contains(link))) {
                 linkToWrapper.delete(link);
                 wrapper = undefined;
             }
 
             if (wrapper === undefined) {
+                if (Date.now() < (rejectedUntil.get(link) || 0)) continue;
                 const href = (link.getAttribute('href') || '').toLowerCase();
                 // Don't cache this rejection: a skeleton link may become card-like later.
                 if (!href.includes('/item/') && !isPromoCardLink(link)) continue;
@@ -551,7 +592,7 @@
                     resolved.contains(btn) ||
                     countDistinctItemIds(resolved) > 1
                 ) {
-                    linkToWrapper.set(link, null);
+                    rejectedUntil.set(link, Date.now() + REJECT_RETRY_MS);
                     continue;
                 }
 
